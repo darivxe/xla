@@ -21,7 +21,9 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
 #include "xla/hlo/transforms/hlo_scheduling/profile_guided_latency_estimator.h"
@@ -61,6 +63,19 @@ bool IsGpuD2DOverlapWindowOpen(
 std::optional<DefaultSchedulerCore::CandidateResult>
 GpuD2DOverlapSchedulingRule(DefaultSchedulerCore::ScheduleCandidate& a,
                             DefaultSchedulerCore::ScheduleCandidate& b);
+
+// Returns an early target scheduling rule that schedules lightweight,
+// memory-bound fusions whose operands are read-only parameters or constants
+// immediately before their earliest consumer in bottom-up scheduling, for
+// computations containing at least one asynchronous collective.
+//
+// Fusions with estimated runtime at least `min_overlap_cost` (for example,
+// large quantized weight dequantizations) remain free to overlap async
+// collectives. Returns nullptr if `min_overlap_cost <= absl::ZeroDuration()` or
+// no computation with an asynchronous collective contains a candidate fusion.
+DefaultSchedulerCore::TargetSchedulingRule
+CreateGpuLightweightIndependentFusionRule(const HloModule& module,
+                                          absl::Duration min_overlap_cost);
 
 // GPU specific resources for latency hiding scheduler.
 //
