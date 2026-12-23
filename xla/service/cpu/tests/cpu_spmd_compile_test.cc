@@ -53,6 +53,11 @@ class CpuSpmdCompileTest : public HloTestBase {
     std::vector<Literal> outputs;
   };
 
+  struct SinglePartitionCallResult {
+    std::unique_ptr<HloModule> optimized_module;
+    Literal output;
+  };
+
   HloModuleConfig GetShardySpmdConfig(int64_t num_partitions) const {
     HloModuleConfig config =
         GetModuleConfigForTest(/*replica_count=*/1, num_partitions);
@@ -133,6 +138,52 @@ ENTRY main {
     return MultiCallSiteResult{
         .optimized_module = optimized_module->Clone(),
         .outputs = *std::move(outputs),
+    };
+  }
+
+  absl::StatusOr<SinglePartitionCallResult>
+  RunSinglePartitionSharedManualComputationCallee(
+      DebugOptions::CpuOptPreset opt_preset) {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_single_partition_shared_manual_comp
+
+xla.sdy.manual_computation_body {
+  %a = f32[4] parameter(0)
+  %b = f32[4] parameter(1)
+  ROOT %added = f32[4] add(%a, %b)
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0)
+  %p1 = f32[4] parameter(1)
+  %c1 = f32[4] call(%p0, %p1),
+    to_apply=xla.sdy.manual_computation_body,
+    frontend_attributes={inlineable="xla_late"}
+  ROOT %c2 = f32[4] call(%c1, %p1),
+    to_apply=xla.sdy.manual_computation_body,
+    frontend_attributes={inlineable="xla_late"}
+}
+)hlo";
+
+    HloModuleConfig config = GetShardySpmdConfig(1);
+    config.mutable_debug_options().set_xla_cpu_opt_preset(opt_preset);
+    absl::StatusOr<
+        std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>>
+        module_and_executable = GetOptimizedModuleForExecutable(kHlo, config);
+    if (!module_and_executable.ok()) {
+      return module_and_executable.status();
+    }
+    const auto& [optimized_module, executable] = *module_and_executable;
+    Literal arg0 = LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f});
+    Literal arg1 = LiteralUtil::CreateR1<float>({10.0f, 20.0f, 30.0f, 40.0f});
+    absl::StatusOr<Literal> output =
+        test_runner().ExecuteWithExecutable(executable.get(), {&arg0, &arg1});
+    if (!output.ok()) {
+      return output.status();
+    }
+    return SinglePartitionCallResult{
+        .optimized_module = optimized_module->Clone(),
+        .output = *std::move(output),
     };
   }
 };
@@ -624,6 +675,269 @@ TEST_F(CpuSpmdCompileTest, ShardyMultiCallSiteAndManualComputationFastCompile) {
   }
 }
 
+TEST_F(CpuSpmdCompileTest, ShardyOutlinedCallPreservesClosedArgSharding) {
+  ASSERT_GE(test_runner().device_count(), 4);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_outlined_call_preserves_closed_arg_sharding
+
+callee {
+  %a = f32[4,4] parameter(0)
+  %b = f32[4,4] parameter(1)
+  %sub = f32[4,4] subtract(%a, %b)
+  %constrained = f32[4,4] custom-call(%a),
+    custom_call_target="Sharding",
+    sharding={mesh['x'=2,'y'=2], [{'x'}, {'y'}]}
+  %abs = f32[4,4] abs(%constrained)
+  ROOT %out = (f32[4,4], f32[4,4]) tuple(%sub, %abs)
+}
+
+ENTRY main {
+  %p0 = f32[4,4] parameter(0), sharding={mesh['x'=2,'y'=2], [{'x'}, {}]}
+  %p1 = f32[4,4] parameter(1), sharding={mesh['x'=2,'y'=2], [{'x'}, {}]}
+  %call = (f32[4,4], f32[4,4]) call(%p0, %p1), to_apply=callee
+  %g0 = f32[4,4] get-tuple-element(%call), index=0
+  %g1 = f32[4,4] get-tuple-element(%call), index=1
+  ROOT %out = (f32[4,4], f32[4,4]) tuple(%g0, %g1),
+    sharding={{mesh['x'=2,'y'=2], [{'x'}, {}]}, {mesh['x'=2,'y'=2], [{'x'}, {'y'}]}}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, GetShardySpmdConfig(4)));
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCall), nullptr);
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kAllGather),
+            nullptr);
+  const Shape& root_shape =
+      optimized_module->entry_computation()->root_instruction()->shape();
+  ASSERT_TRUE(root_shape.IsTuple());
+  ASSERT_EQ(root_shape.tuple_shapes().size(), 2);
+  EXPECT_TRUE(ShapeUtil::Compatible(root_shape.tuple_shapes(0),
+                                    ShapeUtil::MakeShape(F32, {2, 4})))
+      << root_shape.ToString();
+  EXPECT_TRUE(ShapeUtil::Compatible(root_shape.tuple_shapes(1),
+                                    ShapeUtil::MakeShape(F32, {2, 2})))
+      << root_shape.ToString();
+}
+
+TEST_F(CpuSpmdCompileTest, ShardyNonChloCompositeInManualComputation) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  // Exercises a non-CHLO composite inside a manual computation with a 64-bit
+  // composite.version (exceeding int32_t) and inlineable="false". Without
+  // inlining composites before ShardyXLA with kAllowIgnoreFrontendAttributes,
+  // HloFunctionImporter throws on composite.version and
+  // LowerStablehloCompositeCall drops manual sharding.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_non_chlo_composite_in_manual_comp
+
+my_decomp {
+  %x = f32[2] parameter(0)
+  ROOT %y = f32[2] add(%x, %x)
+}
+
+xla.sdy.manual_computation_body {
+  %a = f32[2] parameter(0)
+  ROOT %comp = f32[2] call(%a), to_apply=my_decomp, is_composite=true,
+    frontend_attributes={composite.attributes="{}", composite.name="my.comp", composite.version="3000000000", inlineable="false"}
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0), sharding={mesh['x'=2], [{'x'}]}
+  %p0_sharding = f32[4] custom-call(%p0), custom_call_target="Sharding",
+    custom_call_has_side_effect=true, sharding={mesh['x'=2], [{'x'}]}
+  %g2l = f32[2] custom-call(%p0_sharding),
+    custom_call_target="xla.sdy.GlobalToLocalShape",
+    custom_call_has_side_effect=true, sharding={mesh['x'=2], manual}
+  %manual = f32[2] call(%g2l), to_apply=xla.sdy.manual_computation_body,
+    sharding={mesh['x'=2], manual}, frontend_attributes={inlineable="xla_late"}
+  ROOT %l2g = f32[4] custom-call(%manual),
+    custom_call_target="xla.sdy.LocalToGlobalShape",
+    custom_call_has_side_effect=true, sharding={mesh['x'=2], [{'x'}]}
+}
+)hlo";
+
+  using ModuleAndExecutable =
+      std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>;
+  ASSERT_OK_AND_ASSIGN(
+      ModuleAndExecutable module_and_executable,
+      GetOptimizedModuleForExecutable(kHlo, GetShardySpmdConfig(2)));
+  const auto& [optimized_module, executable] = module_and_executable;
+  EXPECT_EQ(FindInstruction(optimized_module, HloOpcode::kCall), nullptr);
+
+  Literal shard0 = LiteralUtil::CreateR1<float>({1.0f, 2.0f});
+  Literal shard1 = LiteralUtil::CreateR1<float>({3.0f, 4.0f});
+  std::vector<const Literal*> shards = {&shard0, &shard1};
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> outputs,
+      ExecuteReplicated(
+          /*executable_provider=*/[&](int64_t) { return executable.get(); },
+          /*argument_count_provider=*/[](int64_t) { return 1; },
+          /*argument_provider=*/
+          [&](int64_t replica_idx, int64_t) { return shards[replica_idx]; },
+          /*num_devices=*/2, /*run_hlo_passes=*/true));
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_TRUE(LiteralTestUtil::Near(LiteralUtil::CreateR1<float>({2.0f, 4.0f}),
+                                    outputs[0], ErrorSpec{1e-5, 1e-5}));
+  EXPECT_TRUE(LiteralTestUtil::Near(LiteralUtil::CreateR1<float>({6.0f, 8.0f}),
+                                    outputs[1], ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(CpuSpmdCompileTest, ShardyTupleArgCompositeCall) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_tuple_arg_composite_call
+
+my_decomp {
+  %t = (f32[4], f32[4]) parameter(0)
+  %g0 = f32[4] get-tuple-element(%t), index=0
+  %g1 = f32[4] get-tuple-element(%t), index=1
+  ROOT %sum = f32[4] add(%g0, %g1)
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0), sharding={mesh['x'=2], [{'x'}]}
+  %p1 = f32[4] parameter(1), sharding={mesh['x'=2], [{'x'}]}
+  %tup = (f32[4], f32[4]) tuple(%p0, %p1)
+  ROOT %comp = f32[4] call(%tup), to_apply=my_decomp, is_composite=true,
+    frontend_attributes={composite.attributes="{}", composite.name="my.comp", composite.version="1"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, GetShardySpmdConfig(2)));
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCall), nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      optimized_module->entry_computation()->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {2})))
+      << optimized_module->entry_computation()
+             ->root_instruction()
+             ->shape()
+             .ToString();
+}
+
+TEST_F(CpuSpmdCompileTest, ShardyMixedCallAndCustomCallSharedCallee) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  // A callee shared between kCall (kControlFlow) and kCustomCall (kEmbedded)
+  // has CallContext::kBoth and must be split before SpmdPartitioner.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_mixed_call_and_custom_call_shared_callee
+
+callee {
+  %x = f32[4] parameter(0)
+  ROOT %y = f32[4] add(%x, %x)
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0), sharding={mesh['x'=2], [{'x'}]}
+  %p1 = f32[4] parameter(1), sharding={mesh['x'=2], [{}]}
+  %c = f32[4] call(%p0), to_apply=callee
+  %cc = f32[4] custom-call(%p1), custom_call_target="my_custom_call",
+    called_computations={callee}, sharding={mesh['x'=2], [{}]}
+  ROOT %out = (f32[4], f32[4]) tuple(%c, %cc),
+    sharding={{mesh['x'=2], [{'x'}]}, {mesh['x'=2], [{}]}}
+}
+)hlo";
+
+  HloModuleConfig config = GetShardySpmdConfig(2);
+  // Mock the synthetic Host custom-call target in ThunkEmitter; this flag does
+  // not affect HLO passes.
+  config.mutable_debug_options().set_xla_cpu_mock_custom_calls(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCall), nullptr);
+  const HloInstruction* custom_call =
+      FindInstruction(optimized_module.get(), HloOpcode::kCustomCall);
+  ASSERT_NE(custom_call, nullptr);
+  EXPECT_EQ(custom_call->custom_call_target(), "my_custom_call");
+  ASSERT_EQ(custom_call->called_computations().size(), 1);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      custom_call->called_computations()[0]->root_instruction()->shape(),
+      ShapeUtil::MakeShape(F32, {4})));
+  const Shape& root_shape =
+      optimized_module->entry_computation()->root_instruction()->shape();
+  ASSERT_TRUE(root_shape.IsTuple());
+  ASSERT_EQ(root_shape.tuple_shapes().size(), 2);
+  EXPECT_TRUE(ShapeUtil::Compatible(root_shape.tuple_shapes(0),
+                                    ShapeUtil::MakeShape(F32, {2})))
+      << root_shape.ToString();
+  EXPECT_TRUE(ShapeUtil::Compatible(root_shape.tuple_shapes(1),
+                                    ShapeUtil::MakeShape(F32, {4})))
+      << root_shape.ToString();
+}
+
+TEST_F(CpuSpmdCompileTest, ShardySharedCalleeWithCollective) {
+  ASSERT_GE(test_runner().device_count(), 2);
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_shared_callee_with_collective
+
+contracting_dot {
+  %lhs = f32[2,4] parameter(0)
+  %rhs = f32[4,2] parameter(1)
+  ROOT %dot = f32[2,2] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY main {
+  %p0 = f32[2,4] parameter(0), sharding={mesh['x'=2], [{}, {'x'}]}
+  %p1 = f32[2,4] parameter(1), sharding={mesh['x'=2], [{}, {'x'}]}
+  %p2 = f32[4,2] parameter(2), sharding={mesh['x'=2], [{'x'}, {}]}
+  %c0 = f32[2,2] call(%p0, %p2), to_apply=contracting_dot
+  %c1 = f32[2,2] call(%p1, %p2), to_apply=contracting_dot
+  ROOT %out = f32[2,2] add(%c0, %c1), sharding={mesh['x'=2], [{}, {}]}
+}
+)hlo";
+
+  // Global inputs:
+  //   p0 = [[1, 2, 3, 4], [5, 6, 7, 8]]
+  //   p1 = [[1, 1, 1, 1], [2, 2, 2, 2]]
+  //   p2 = [[1, 0], [0, 1], [1, 0], [0, 1]]
+  // dot(p0, p2) + dot(p1, p2) = [[4, 6], [12, 14]] + [[2, 2], [4, 4]]
+  //                           = [[6, 8], [16, 18]].
+  Literal p0_s0 = LiteralUtil::CreateR2<float>({{1.0f, 2.0f}, {5.0f, 6.0f}});
+  Literal p0_s1 = LiteralUtil::CreateR2<float>({{3.0f, 4.0f}, {7.0f, 8.0f}});
+  Literal p1_s0 = LiteralUtil::CreateR2<float>({{1.0f, 1.0f}, {2.0f, 2.0f}});
+  Literal p1_s1 = LiteralUtil::CreateR2<float>({{1.0f, 1.0f}, {2.0f, 2.0f}});
+  Literal p2_s0 = LiteralUtil::CreateR2<float>({{1.0f, 0.0f}, {0.0f, 1.0f}});
+  Literal p2_s1 = LiteralUtil::CreateR2<float>({{1.0f, 0.0f}, {0.0f, 1.0f}});
+  std::vector<std::vector<const Literal*>> shard_args = {
+      {&p0_s0, &p1_s0, &p2_s0},
+      {&p0_s1, &p1_s1, &p2_s1},
+  };
+  Literal expected =
+      LiteralUtil::CreateR2<float>({{6.0f, 8.0f}, {16.0f, 18.0f}});
+
+  for (DebugOptions::CpuOptPreset preset :
+       {DebugOptions::CPU_OPT_PRESET_DEFAULT,
+        DebugOptions::CPU_OPT_PRESET_FAST_COMPILE}) {
+    SCOPED_TRACE(DebugOptions::CpuOptPreset_Name(preset));
+    HloModuleConfig config = GetShardySpmdConfig(2);
+    config.mutable_debug_options().set_xla_cpu_opt_preset(preset);
+    using ModuleAndExecutable =
+        std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>;
+    ASSERT_OK_AND_ASSIGN(ModuleAndExecutable module_and_executable,
+                         GetOptimizedModuleForExecutable(kHlo, config));
+    const auto& [optimized_module, executable] = module_and_executable;
+    EXPECT_EQ(FindInstruction(optimized_module, HloOpcode::kCall), nullptr);
+    EXPECT_NE(FindInstruction(optimized_module, HloOpcode::kAllReduce),
+              nullptr);
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<Literal> outputs,
+        ExecuteReplicated(
+            /*executable_provider=*/[&](int64_t) { return executable.get(); },
+            /*argument_count_provider=*/[](int64_t) { return 3; },
+            /*argument_provider=*/
+            [&](int64_t replica_idx, int64_t arg_idx) {
+              return shard_args[replica_idx][arg_idx];
+            },
+            /*num_devices=*/2, /*run_hlo_passes=*/true));
+    ASSERT_EQ(outputs.size(), 2);
+    for (int64_t i = 0; i < 2; ++i) {
+      SCOPED_TRACE(i);
+      EXPECT_TRUE(
+          LiteralTestUtil::Near(expected, outputs[i], ErrorSpec{1e-5, 1e-5}));
+    }
+  }
+}
+
 TEST_F(CpuSpmdCompileTest, ShardySinglePartitionManualComputation) {
   constexpr absl::string_view kHlo = R"hlo(
 HloModule shardy_single_partition_manual_comp
@@ -665,6 +979,33 @@ ENTRY main {
   EXPECT_TRUE(LiteralTestUtil::Near(expected, result, ErrorSpec{1e-5, 1e-5}));
 }
 
+TEST_F(CpuSpmdCompileTest, ShardySinglePartitionSharedManualComputationCallee) {
+  ASSERT_OK_AND_ASSIGN(SinglePartitionCallResult result,
+                       RunSinglePartitionSharedManualComputationCallee(
+                           DebugOptions::CPU_OPT_PRESET_DEFAULT));
+  EXPECT_EQ(FindInstruction(result.optimized_module.get(), HloOpcode::kCall),
+            nullptr);
+  // Two chained add(a, b) calls compute (p0 + p1) + p1 = p0 + 2 * p1
+  // for p0 = {1, 2, 3, 4} and p1 = {10, 20, 30, 40}.
+  Literal expected = LiteralUtil::CreateR1<float>({21.0f, 42.0f, 63.0f, 84.0f});
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, result.output, ErrorSpec{1e-5, 1e-5}));
+}
+
+TEST_F(CpuSpmdCompileTest,
+       ShardySinglePartitionSharedManualComputationCalleeFastCompile) {
+  ASSERT_OK_AND_ASSIGN(SinglePartitionCallResult result,
+                       RunSinglePartitionSharedManualComputationCallee(
+                           DebugOptions::CPU_OPT_PRESET_FAST_COMPILE));
+  EXPECT_EQ(FindInstruction(result.optimized_module.get(), HloOpcode::kCall),
+            nullptr);
+  // Two chained add(a, b) calls compute (p0 + p1) + p1 = p0 + 2 * p1
+  // for p0 = {1, 2, 3, 4} and p1 = {10, 20, 30, 40}.
+  Literal expected = LiteralUtil::CreateR1<float>({21.0f, 42.0f, 63.0f, 84.0f});
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, result.output, ErrorSpec{1e-5, 1e-5}));
+}
+
 TEST_F(CpuSpmdCompileTest,
        ShardySinglePartitionUseTupleArgsAndManualComputation) {
   constexpr absl::string_view kHlo = R"hlo(
@@ -704,6 +1045,79 @@ ENTRY main {
   EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCustomCall),
             nullptr);
   EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCall), nullptr);
+}
+
+TEST_F(CpuSpmdCompileTest,
+       ShardySinglePartitionUseTupleArgsWithSdyCustomCalls) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_single_partition_tuple_args_sdy_custom_calls,
+  frontend_attributes={xla.sdy.use_tuple_args="t", xla.sdy.meshes={mesh = #sdy.mesh<[]>}}
+
+xla.sdy.manual_computation_body {
+  %a = f32[4] parameter(0)
+  %b = f32[4] parameter(1)
+  ROOT %added = f32[4] add(%a, %b)
+}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0)
+  %p1 = f32[4] parameter(1)
+  %group = () custom-call(%p0), custom_call_target="xla.sdy.ShardingGroup",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla.sdy.sharding_group_id="0 : i64"}
+  %call = f32[4] call(%p0, %p1),
+    to_apply=xla.sdy.manual_computation_body,
+    frontend_attributes={inlineable="xla_late"}
+  ROOT %result_sharding = f32[4] custom-call(%call),
+    custom_call_target="xla.sdy.FuncResultSharding",
+    custom_call_has_side_effect=true,
+    frontend_attributes={xla.sdy.sharding="#sdy.sharding_per_value<[<@mesh, [{}]>]>"}
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, GetShardySpmdConfig(1)));
+  ASSERT_EQ(optimized_module->entry_computation()->num_parameters(), 1);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      optimized_module->entry_computation()->parameter_instruction(0)->shape(),
+      ShapeUtil::MakeTupleShape(
+          {ShapeUtil::MakeShape(F32, {4}), ShapeUtil::MakeShape(F32, {4})})));
+  EXPECT_FALSE(optimized_module->frontend_attributes().map().contains(
+      "xla.sdy.use_tuple_args"));
+  EXPECT_FALSE(
+      optimized_module->frontend_attributes().map().contains("xla.sdy.meshes"));
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCustomCall),
+            nullptr);
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCall), nullptr);
+}
+
+TEST_F(CpuSpmdCompileTest,
+       ShardySinglePartitionUseTupleArgsStripsMalformedFuncResultSharding) {
+  // ShardingRemover must run before ShardyXLA(false) on single-partition CPU so
+  // xla.sdy.FuncResultSharding without xla.sdy.sharding / xla.sdy.meshes is
+  // stripped instead of hitting CHECKs in
+  // ExtractShardyResultShardingFromFrontendAttrs.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shardy_single_partition_tuple_args_malformed_result_sharding,
+  frontend_attributes={xla.sdy.use_tuple_args="t"}
+
+ENTRY main {
+  %p0 = f32[4] parameter(0)
+  %p1 = f32[4] parameter(1)
+  %sum = f32[4] add(%p0, %p1)
+  ROOT %result_sharding = f32[4] custom-call(%sum),
+    custom_call_target="xla.sdy.FuncResultSharding",
+    custom_call_has_side_effect=true
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, GetShardySpmdConfig(1)));
+  ASSERT_EQ(optimized_module->entry_computation()->num_parameters(), 1);
+  EXPECT_FALSE(optimized_module->frontend_attributes().map().contains(
+      "xla.sdy.use_tuple_args"));
+  EXPECT_EQ(FindInstruction(optimized_module.get(), HloOpcode::kCustomCall),
+            nullptr);
 }
 
 TEST_F(CpuSpmdCompileTest, ShardyManualComputationAsyncCollectives) {

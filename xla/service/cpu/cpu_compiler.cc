@@ -518,18 +518,37 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
           num_partitions);
     }
     HloPassPipeline spmd_pipeline("spmd-partitioner");
-    // Run some IR cleanup passes before running the SPMD partitioning
-    // passes.
     AddHloVerifier(&spmd_pipeline);
-    spmd_pipeline.AddPass<FlattenCallGraph>();
-    spmd_pipeline.AddPass<CallInliner>();
     if (use_shardy_partitioner) {
+      // Inline composite calls before ShardyXLA: Shardy has no sharding rule
+      // for stablehlo.composite and HloFunctionImporter does not support
+      // flattened tuple args/results on composite calls (b/354721812). In
+      // direct MLIR-to-Shardy mode, non-CHLO composites will be lowered in MLIR
+      // before Shardy instead.
+      spmd_pipeline.AddPass<CallInliner>(
+          /*single_call_site=*/false,
+          /*composites_to_preserve=*/absl::flat_hash_set<std::string>{},
+          /*override_policy=*/
+          [](const CallGraph&, const HloInstruction* instruction) {
+            return instruction->is_composite()
+                       ? CallInliner::InlineOverridePolicy::
+                             kAllowIgnoreFrontendAttributes
+                       : CallInliner::InlineOverridePolicy::kProhibitInline;
+          });
       spmd_pipeline.AddPass<sdy::ShardyXLA>();
       spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>(
           StripMemoryPlacementAnnotations::ShardingMode::
               kPostShardingPropagation);
       spmd_pipeline.AddPass<ZeroSizedHloElimination>();
+      // Split any computation shared between kCall (control-flow) and embedded
+      // callers (e.g., kCustomCall) before SpmdPartitioner, while leaving pure
+      // kCall-only callees deduplicated.
+      spmd_pipeline.AddPass<FlattenCallGraph>(
+          FlattenCallGraph::SkipCloningForCalls);
     } else {
+      // Run legacy IR cleanup passes before ShardingPropagation.
+      spmd_pipeline.AddPass<FlattenCallGraph>();
+      spmd_pipeline.AddPass<CallInliner>();
       spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
       spmd_pipeline.AddPass<ZeroSizedHloElimination>();
       spmd_pipeline.AddPass<ShardingPropagation>(
@@ -557,21 +576,32 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
           }
           return CallInliner::InlineOverridePolicy::kProhibitInline;
         });
+    // Shardy keeps regular calls outlined through SpmdPartitioner; flatten
+    // shared callees here so the pre-fusion single-call-site CallInliner can
+    // inline them.
+    if (use_shardy_partitioner && flatten_before_fusion) {
+      spmd_pipeline.AddPass<FlattenCallGraph>();
+    }
     ABSL_RETURN_IF_ERROR(spmd_pipeline.Run(module).status());
   } else {
     HloPassPipeline sharding_removal_pipeline("sharding-removal");
     AddHloVerifier(&sharding_removal_pipeline);
-    if (flatten_before_fusion) {
+    if (!use_shardy_partitioner && flatten_before_fusion) {
       sharding_removal_pipeline.AddPass<FlattenCallGraph>();
     }
     // Remove redundant sharding ops when partition_count == 1.
     sharding_removal_pipeline.AddPass<ShardingRemover>();
-    // Run ShardyXLA without propagation, which enforces use-tuple-args.
+    // Run ShardyXLA without propagation, which enforces use-tuple-args and
+    // clears `inlineable="xla_late"` on manual computations before
+    // FlattenCallGraph.
     if (use_shardy_partitioner) {
       sharding_removal_pipeline.AddPass<sdy::ShardyXLA>(
           /*runSdyShardingPropagation=*/false);
     }
     sharding_removal_pipeline.AddPass<StripMemoryPlacementAnnotations>();
+    if (use_shardy_partitioner && flatten_before_fusion) {
+      sharding_removal_pipeline.AddPass<FlattenCallGraph>();
+    }
     sharding_removal_pipeline.AddPass<ControlDepRewriter>();
     sharding_removal_pipeline.AddPass<NullaryFunctionWrapInliner>();
     sharding_removal_pipeline.AddPass<HloDCE>();
